@@ -1,0 +1,123 @@
+---
+title: "calculate_pseudobulk"
+output: html_document
+date: "2025-09-07"
+---
+
+To re-run the following code you will need to change the following:
+* `file` where original scRNAseq h5ad is located
+* `outdir` where aggregated logcounts will be saved
+* (Optional) add a different cell type to `colData`and switch from current default `wg2_scpred_prediction`
+
+
+```{r}
+library(HDF5Array)
+library(BiocParallel)
+library(biomaRt)
+```
+
+```{r}
+# Verona
+folder = "/dskh/nobackup/biostat/datasets/cardio_bioheart/"
+file = "bioheart_only_975_donors_concatenated_harmony_filtered_min1000genes.h5ad"
+rnaseq = readH5AD(file.path(folder, file), raw = TRUE, use_hdf5 = TRUE)
+```
+
+```{r}
+logcounts = altExp(rnaseq, "raw")
+alt_gene_ids = rowData(logcounts)$gene_ids
+ensembl = useMart("ensembl", dataset="hsapiens_gene_ensembl")
+bm = getBM(attributes=c( "hgnc_symbol","ensembl_gene_id"), filters = "ensembl_gene_id", values=alt_gene_ids, mart=ensembl)
+
+# We drop genes where mapped symbol is na, duplicate or empty string
+bm = bm[!is.na(bm$hgnc_symbol) & nzchar(bm$hgnc_symbol), ]
+bm = bm[!duplicated(bm$hgnc_symbol), ]
+
+# Define bad genes directly on bm$hgnc_symbol
+bad_genes <- unique(c(
+  grep("^MT-",  bm$hgnc_symbol, value = TRUE),
+  grep("^MTMR", bm$hgnc_symbol, value = TRUE),
+  grep("^MTND", bm$hgnc_symbol, value = TRUE),
+  grep("RPL|RPS", bm$hgnc_symbol, value = TRUE),
+  "NEAT1", "TMSB4X", "TMSB10",
+  grep("^mt-",  bm$hgnc_symbol, value = TRUE),
+  grep("^Mtmr", bm$hgnc_symbol, value = TRUE),
+  grep("^Mtnd", bm$hgnc_symbol, value = TRUE),
+  grep("Rpl|Rps", bm$hgnc_symbol, value = TRUE),
+  "Neat1", "Tmsb4x", "Tmsb10"
+))
+
+# Filter them out
+bm = bm[!bm$hgnc_symbol %in% bad_genes, ]
+
+sym_map = setNames(bm$hgnc_symbol, bm$ensembl_gene_id)
+sym = unname(sym_map[alt_gene_ids])
+
+rownames(logcounts) <- sym
+logcounts <- logcounts[!is.na(sym), ]
+colData(logcounts) = colData(rnaseq)
+```
+
+```{r}
+# Verona
+out_dir = "/dskh/nobackup/biostat/datasets/cardio_bioheart/cell_type_specific_h5ad"
+
+# Perform mean logcount summarisation across cell types
+logcounts_mat = assay(logcounts, "X")
+meta = as.data.frame(colData(logcounts))
+first_batch_map = sapply(split(meta$batch, meta$cpg_id), `[`, 1)
+
+for (ct in sort(unique(meta$wg2_scpred_prediction))) {
+  keep_ct  <- which(meta$wg2_scpred_prediction == ct)
+  cpg_cols <- which(meta$batch == first_batch_map[as.character(meta$cpg_id)])
+  cols     <- intersect(keep_ct, cpg_cols)
+  if (!length(cols)) next
+
+  ct_slug  <- gsub("[^A-Za-z0-9]+", "_", ct)
+  out_file <- file.path(out_dir, paste0(ct_slug, ".h5"))
+  if (!file.exists(out_file)) {
+    writeHDF5Array(logcounts_mat[, cols, drop = FALSE],
+                   filepath = out_file, name = "X", chunkdim = c(500, 500))
+  }
+
+  X_mat <- HDF5Array(out_file, "X")
+  sce   <- SingleCellExperiment(assays = list(X = X_mat),
+                                colData = meta[cols, , drop = FALSE])
+
+  agg <- aggregateAcrossCells(sce, ids = sce$cpg_id, statistics = "mean",
+                              store.number = "cell_count", use.assay.type = "X")
+
+  saveRDS(agg, file = file.path(out_dir, paste0(ct_slug, "_agg.rds")))
+}
+
+```
+
+```{r}
+rds_files <- list.files(out_dir, pattern = "_agg.rds$", full.names = TRUE)
+
+# Load and combine
+combined_list <- list()
+for (file in rds_files) {
+  ct_slug <- gsub("_agg.rds$", "", basename(file))
+  agg <- readRDS(file)
+  agg$cell_type <- ct_slug
+  combined_list[[ct_slug]] <- agg
+}
+
+stopifnot(all(sapply(combined_list, rownames) == rownames(combined_list[[1]])))
+all_assays <- lapply(names(combined_list), function(ct) {
+  assay(combined_list[[ct]], "X")
+})
+combined_assay <- do.call(cbind, all_assays)
+colnames(combined_assay) <- paste0(colnames(combined_assay), "_", rep(names(combined_list), sapply(combined_list, ncol)))
+
+all_coldata <- do.call(rbind, lapply(combined_list, colData))
+rownames(all_coldata) <- colnames(combined_assay)
+
+pseudobulk_sce <- SingleCellExperiment(
+  assays = list(X = combined_assay),  # Add other assays if you have them, e.g., cell_count
+  colData = all_coldata
+)
+saveRDS(pseudobulk_sce, file = file.path(out_dir, "pseudobulk_all_celltypes.rds"))
+```
+
